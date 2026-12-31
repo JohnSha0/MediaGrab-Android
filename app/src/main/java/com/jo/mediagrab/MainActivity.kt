@@ -1,9 +1,12 @@
 package com.jo.mediagrab
 
+import android.content.ContentValues
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.provider.MediaStore
 import android.view.View
 import android.widget.ArrayAdapter
 import android.widget.CheckBox
@@ -50,9 +53,9 @@ class MainActivity : AppCompatActivity() {
     )
 
     private val compressPresets = listOf(
-        "1080p H.265 (Smallest, ~50% smaller)",
-        "720p H.265 (Fast & compact)",
-        "1080p H.264 (Max compatibility)"
+        "1080p Balanced (Compact MP4)",
+        "720p Fast & Small (Compact MP4)",
+        "Original Res (Light compress)"
     )
 
     private val pickVideoLauncher =
@@ -241,41 +244,93 @@ class MainActivity : AppCompatActivity() {
         val idx = compressPresetSpinner.selectedItemPosition
         runOnUiThread { compressStatusText.text = "Copying input & starting FFmpeg…" }
         compressExecutor.submit {
+            val tempIn = File(cacheDir, "compress_in_${System.currentTimeMillis()}.mp4")
+            val tempOut = File(cacheDir, "compress_out_${System.currentTimeMillis()}.mp4")
             try {
-                val tempIn = File(cacheDir, "compress_in_${System.currentTimeMillis()}.mp4")
                 contentResolver.openInputStream(uri)?.use { input ->
                     tempIn.outputStream().use { output -> input.copyTo(output) }
                 }
-                val outDir = File(
-                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES),
-                    "MediaGrab"
-                ).apply { mkdirs() }
-                val outFile = File(outDir, "compressed_${System.currentTimeMillis()}.mp4")
 
-                val cmd = when (idx) {
-                    0 -> arrayOf("-i", tempIn.absolutePath, "-vf", "scale='min(1920,iw)':-2", "-c:v", "libx265", "-crf", "26", "-preset", "fast", "-c:a", "aac", "-b:a", "128k", outFile.absolutePath)
-                    1 -> arrayOf("-i", tempIn.absolutePath, "-vf", "scale='min(1280,iw)':-2", "-c:v", "libx265", "-crf", "27", "-preset", "fast", "-c:a", "aac", "-b:a", "128k", outFile.absolutePath)
-                    else -> arrayOf("-i", tempIn.absolutePath, "-vf", "scale='min(1920,iw)':-2", "-c:v", "libx264", "-crf", "23", "-preset", "fast", "-c:a", "aac", "-b:a", "128k", outFile.absolutePath)
+                val ffmpegBin = File(applicationInfo.nativeLibraryDir, "libffmpeg.so")
+                val envPath = applicationInfo.nativeLibraryDir
+
+                // Check which H.264/HEVC encoder is compiled into bundled libffmpeg.so
+                val encProc = ProcessBuilder(listOf(ffmpegBin.absolutePath, "-encoders"))
+                    .apply { environment()["LD_LIBRARY_PATH"] = envPath }
+                    .redirectErrorStream(true)
+                    .start()
+                val encOut = encProc.inputStream.bufferedReader().readText()
+                encProc.waitFor()
+
+                val vCodecArgs = when {
+                    encOut.contains("libx264") -> listOf("-c:v", "libx264", "-crf", "24", "-preset", "fast")
+                    encOut.contains("h264_mediacodec") -> listOf("-c:v", "h264_mediacodec", "-b:v", "2500k")
+                    else -> listOf("-c:v", "mpeg4", "-q:v", "5")
                 }
 
-                // Uses the bundled FFmpeg binary via ProcessBuilder or YoutubeDL's FFmpeg wrapper
-                val ffmpegBin = File(applicationInfo.nativeLibraryDir, "libffmpeg.so")
-                val pb = ProcessBuilder(listOf(ffmpegBin.absolutePath) + cmd.toList()).redirectErrorStream(true)
-                val proc = pb.start()
-                val exit = proc.waitFor()
-                tempIn.delete()
+                val scaleArgs = when (idx) {
+                    0 -> listOf("-vf", "scale='min(1920,iw)':-2")
+                    1 -> listOf("-vf", "scale='min(1280,iw)':-2")
+                    else -> emptyList()
+                }
 
-                runOnUiThread {
-                    compressStatusText.text = if (exit == 0) {
-                        val mb = outFile.length() / (1024.0 * 1024.0)
-                        "Saved (${String.format("%.1f", mb)} MB): ${outFile.absolutePath}"
-                    } else {
-                        "FFmpeg exited with code $exit"
+                val cmd = listOf(ffmpegBin.absolutePath, "-y", "-i", tempIn.absolutePath) +
+                    scaleArgs +
+                    vCodecArgs +
+                    listOf("-c:a", "aac", "-b:a", "128k", tempOut.absolutePath)
+
+                val pb = ProcessBuilder(cmd)
+                    .apply { environment()["LD_LIBRARY_PATH"] = envPath }
+                    .redirectErrorStream(true)
+                val proc = pb.start()
+                val logTail = proc.inputStream.bufferedReader().readLines().takeLast(4)
+                val exit = proc.waitFor()
+
+                if (exit == 0 && tempOut.exists() && tempOut.length() > 0) {
+                    val savedName = "MediaGrab_${System.currentTimeMillis()}.mp4"
+                    val savedLoc = saveVideoToMovies(tempOut, savedName)
+                    val mb = tempOut.length() / (1024.0 * 1024.0)
+                    runOnUiThread {
+                        compressStatusText.text = "Saved (${String.format("%.1f", mb)} MB): $savedLoc"
                     }
+                } else {
+                    val errText = logTail.joinToString("\n").ifEmpty { "FFmpeg exited with code $exit" }
+                    runOnUiThread { compressStatusText.text = "Error ($exit):\n$errText" }
                 }
             } catch (e: Exception) {
                 runOnUiThread { compressStatusText.text = "Compression error: ${e.message}" }
+            } finally {
+                tempIn.delete()
+                tempOut.delete()
             }
         }
+    }
+
+    private fun saveVideoToMovies(src: File, displayName: String): String {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val values = ContentValues().apply {
+                put(MediaStore.Video.Media.DISPLAY_NAME, displayName)
+                put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+                put(MediaStore.Video.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/MediaGrab")
+                put(MediaStore.Video.Media.IS_PENDING, 1)
+            }
+            val uri = contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
+            if (uri != null) {
+                contentResolver.openOutputStream(uri)?.use { out ->
+                    src.inputStream().use { inp -> inp.copyTo(out) }
+                }
+                values.clear()
+                values.put(MediaStore.Video.Media.IS_PENDING, 0)
+                contentResolver.update(uri, values, null, null)
+                return "Movies/MediaGrab/$displayName"
+            }
+        }
+        val outDir = File(
+            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES),
+            "MediaGrab"
+        ).apply { mkdirs() }
+        val dst = File(outDir, displayName)
+        src.copyTo(dst, overwrite = true)
+        return dst.absolutePath
     }
 }
